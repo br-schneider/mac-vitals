@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mac-vitals.sample</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>@@RUNTIME@@/bin/sample.sh</string>
+    </array>
+
+    <key>StartInterval</key>
+    <integer>60</integer>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <!-- ProcessType=Background applies the kernel's DARWIN_BG class, which
+         supersedes (and is what Apple recommends instead of) Nice and
+         LowPriorityIO per launchd.plist(5). We deliberately do not set those. -->
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <!-- Bound the script's wall time. Default ~1.5s; if `top` or `macmon`
+         hangs, ExitTimeOut delivers SIGTERM after 30s and SIGKILL shortly
+         after, so we never accumulate orphaned children of a stuck job. -->
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+
+    <!-- Force the entire process group down with the parent. Belt-and-
+         suspenders against `top` or `macmon` lingering past sample.sh. -->
+    <key>AbandonProcessGroup</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>@@HOME@@/Library/Application Support/MacVitals/logs/sample.out</string>
+
+    <key>StandardErrorPath</key>
+    <string>@@HOME@@/Library/Application Support/MacVitals/logs/sample.err</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <!-- Pin C locale so awk/du/gzip parse top output deterministically. -->
+        <key>LC_ALL</key>
+        <string>C</string>
+    </dict>
+</dict>
+</plist>

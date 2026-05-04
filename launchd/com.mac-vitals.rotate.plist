@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.mac-vitals.rotate</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>@@RUNTIME@@/bin/rotate.sh</string>
+    </array>
+
+    <!-- Local-time schedule. If the machine is asleep at 03:30, launchd fires
+         once on next wake (missed firings coalesce; it does NOT wake the
+         system). For a daily rotation this is the right behavior. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <!-- Compression of a few MB of NDJSON should finish in well under a
+         minute, but cap at 5 minutes in case zstd -19 is unusually slow. -->
+    <key>ExitTimeOut</key>
+    <integer>300</integer>
+
+    <key>AbandonProcessGroup</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>@@HOME@@/Library/Application Support/MacVitals/logs/rotate.out</string>
+
+    <key>StandardErrorPath</key>
+    <string>@@HOME@@/Library/Application Support/MacVitals/logs/rotate.err</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LC_ALL</key>
+        <string>C</string>
+        <!-- Total raw-data cap in MB. Edit this value, then re-run install.sh
+             (or bootout + bootstrap) for the change to take effect. -->
+        <key>MAC_VITALS_CAP_MB</key>
+        <string>1024</string>
+    </dict>
+</dict>
+</plist>

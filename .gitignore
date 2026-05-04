@@ -1,0 +1,24 @@
+# macOS noise
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+.Spotlight-V100
+.Trashes
+Icon?
+
+# Editor / IDE
+.vscode/
+.idea/
+*.iml
+*.swp
+*.swo
+*~
+
+# Local artifacts
+/data/
+/test-data/
+*.tmp
+*.log
+.env
+.env.local

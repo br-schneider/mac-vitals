@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint (zsh -n + plutil -lint + behavioral fixtures)
+    runs-on: macos-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@v4
+
+      - name: zsh syntax check
+        run: |
+          zsh -n bin/sample.sh
+          zsh -n bin/rotate.sh
+          zsh -n bin/query.sh
+          zsh -n bin/vitals
+          zsh -n install.sh
+          zsh -n uninstall.sh
+
+      - name: plutil lint plists
+        run: |
+          for f in launchd/*.plist; do
+            plutil -lint "$f"
+          done
+
+      # Note: we intentionally do NOT run shellcheck. It cannot parse zsh
+      # glob qualifiers (`*.ndjson(N.Om)`) or zsh parameter flags
+      # (`${(@on)files}`), so its output is dominated by parse errors that
+      # don't reflect real bugs. `zsh -n` above is the canonical check.
+
+      - name: Behavioral test fixtures
+        # Catches the bugs that syntax-only linting can't:
+        #   - plist generation safe against XML-special characters
+        #   - read-side filter recovers past mid-file invalid lines
+        #   - query.sh rejects fractional / non-numeric DAYS / HOURS / PCT
+        run: ./tests/run-all.sh
+
+      - name: Verify required OSS files exist
+        run: |
+          test -f LICENSE
+          test -f README.md
+          test -f SECURITY.md
+          test -f CODE_OF_CONDUCT.md
+          test -f CONTRIBUTING.md
+          test -f CHANGELOG.md
+          echo "✓ all OSS scaffolding files present"

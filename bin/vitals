@@ -1,0 +1,410 @@
+#!/bin/zsh
+# vitals — entry point for mac-vitals.
+# A single command that dispatches to the underlying scripts so users don't
+# have to remember absolute paths.
+
+set -euo pipefail
+setopt NULL_GLOB
+# `vitals repair` writes new files (the cleaned-up day file and a sibling
+# .broken.ndjson). Without this umask, those would inherit the caller's umask
+# (typically 022 → 0644), exposing process-history data to other users on the
+# same machine and contradicting the README's 0600 guarantee.
+umask 077
+
+# Resolve the real script location even when invoked through a symlink.
+self="${0:A}"
+HERE="${self:h}"
+ROOT="${HERE:h}"
+# DATA_DIR is normally ~/Library/Application Support/MacVitals; tests can
+# override via MAC_VITALS_DATA_DIR to exercise this binary against fixtures.
+DATA_DIR="${MAC_VITALS_DATA_DIR:-${HOME}/Library/Application Support/MacVitals}"
+RAW_DIR="${DATA_DIR}/raw"
+LOG_DIR="${DATA_DIR}/logs"
+UID_NUM="$(id -u)"
+
+usage() {
+  cat <<'EOF'
+vitals — minute-resolution macOS system metrics logger
+
+USAGE
+  vitals <command> [args]
+
+QUERIES
+  today                 pretty-print today's records
+  peaks [PCT]           records where weighted CPU > PCT (default 0.8)
+  top-cpu [DAYS]        top processes by max CPU% over last N days (default 7)
+  gpu [HOURS]           GPU power timeline last N hours (default 24)
+  raw                   full record stream — pipe to your own jq filter
+
+INSPECTION
+  status                show install state, last sample, data size
+  doctor                check for gaps, parse errors, schema drift
+  tail                  follow today's log (Ctrl-C to stop)
+
+REPAIR
+  repair YYYY-MM-DD     drop torn lines from a day's file (broken → *.broken.ndjson)
+
+LIFECYCLE
+  install               install LaunchAgents (run once from the repo)
+  uninstall [--purge]   remove LaunchAgents (--purge also deletes data)
+  sample                run one sample now (debugging)
+  rotate                run the rotator now (debugging)
+  fire                  ask launchd to fire one sample now (debugging)
+
+  help, -h, --help      show this message
+EOF
+}
+
+# ─── shared helpers ─────────────────────────────────────────────────────────
+
+# `launchctl list` was unreliable on some macOS configurations — modern code
+# uses `launchctl print` instead. Returns the agent state string or "NOT LOADED".
+agent_state() {
+  local label="$1" out
+  if ! out="$(launchctl print "gui/${UID_NUM}/${label}" 2>/dev/null)"; then
+    echo "NOT LOADED"
+    return
+  fi
+  # Parse `state = ...` and `last exit code = ...` from the print output.
+  # `last exit code` is either an integer or "(never exited)" — only flag the
+  # numeric, non-zero case as a warning.
+  local state exit_field
+  state="$(printf '%s\n' "$out" | /usr/bin/awk '/^[[:space:]]*state =/ {print $3; exit}')"
+  exit_field="$(printf '%s\n' "$out" | /usr/bin/awk '/last exit code =/ {print $5; exit}')"
+  if [[ "$state" == "running" ]]; then
+    local pid
+    pid="$(printf '%s\n' "$out" | /usr/bin/awk '/^[[:space:]]*pid =/ {print $3; exit}')"
+    echo "running (PID ${pid:-?})"
+  elif [[ "$exit_field" =~ ^-?[0-9]+$ && "$exit_field" != "0" ]]; then
+    echo "loaded, last exit ${exit_field} ⚠"
+  else
+    echo "loaded, idle"
+  fi
+}
+
+agent_loaded() {
+  launchctl print "gui/${UID_NUM}/$1" >/dev/null 2>&1
+}
+
+today_local() { /bin/date +%Y-%m-%d; }
+now_iso()     { /bin/date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+total_raw_size() {
+  if [[ -d "${RAW_DIR}" ]]; then
+    /usr/bin/du -sh "${RAW_DIR}" 2>/dev/null | /usr/bin/awk '{print $1}'
+  else
+    echo "0"
+  fi
+}
+
+# Cap as set in the rotate plist.
+cap_mb() {
+  /usr/bin/plutil -extract EnvironmentVariables.MAC_VITALS_CAP_MB raw \
+    "${HOME}/Library/LaunchAgents/com.mac-vitals.rotate.plist" 2>/dev/null \
+    || echo "1024"
+}
+
+eviction_count() {
+  local f="${LOG_DIR}/rotate.log"
+  if [[ -f "$f" ]]; then
+    /usr/bin/grep -c '^.* rotate: evicted ' "$f" 2>/dev/null || echo 0
+  else
+    echo 0
+  fi
+}
+
+# Read an NDJSON file safely — drops torn lines defensively, handles
+# .ndjson, .ndjson.gz, .ndjson.zst transparently. Same logic query.sh uses.
+# `jq -Rc 'fromjson? | select(...)'` recovers from invalid lines anywhere in
+# the file, not just at the end (the streaming form `jq -c 'select(...)'`
+# stops at the first parse error, silently dropping later valid records).
+read_log_safe() {
+  local f="$1" reader
+  case "$f" in
+    *.ndjson.gz)  reader=(/usr/bin/gzcat "$f") ;;
+    *.ndjson.zst)
+      if command -v zstdcat >/dev/null 2>&1; then
+        reader=(zstdcat "$f")
+      else
+        reader=(zstd -dc "$f")
+      fi
+      ;;
+    *.ndjson)     reader=(/bin/cat "$f") ;;
+    *)            return 0 ;;
+  esac
+  "${reader[@]}" 2>/dev/null | jq -Rc 'fromjson? | select(type == "object")' 2>/dev/null || true
+}
+
+# Last fully-valid record from today's file (or empty if none).
+last_valid_record_today() {
+  local f="${RAW_DIR}/$(today_local).ndjson"
+  [[ -f "$f" ]] || return 0
+  read_log_safe "$f" | /usr/bin/tail -1
+}
+
+# ─── commands ──────────────────────────────────────────────────────────────
+
+cmd_status() {
+  echo "agent state:"
+  echo "  sample : $(agent_state com.mac-vitals.sample)"
+  echo "  rotate : $(agent_state com.mac-vitals.rotate)"
+
+  local today f records last_record last_ts
+  today="$(today_local)"
+  f="${RAW_DIR}/${today}.ndjson"
+  if [[ -f "$f" ]]; then
+    records="$(/usr/bin/wc -l < "$f" | /usr/bin/tr -d ' ')"
+    last_record="$(last_valid_record_today)"
+    if [[ -n "$last_record" ]]; then
+      last_ts="$(printf '%s' "$last_record" | jq -r '.ts // ""' 2>/dev/null)"
+    fi
+  else
+    records=0
+    last_ts=""
+  fi
+
+  echo
+  echo "today (${today}, local):"
+  echo "  records      : ${records}"
+  if [[ -n "${last_ts:-}" ]]; then
+    local now_epoch last_epoch
+    now_epoch="$(/bin/date -u +%s)"
+    if last_epoch="$(/bin/date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$last_ts" +%s 2>/dev/null)"; then
+      local age=$(( now_epoch - last_epoch ))
+      echo "  last sample  : ${last_ts} (${age}s ago)"
+    else
+      echo "  last sample  : ${last_ts} (age unknown)"
+    fi
+  else
+    echo "  last sample  : (none yet)"
+  fi
+
+  echo "  total raw    : $(total_raw_size)"
+  echo "  cap          : $(cap_mb) MB"
+  local evict
+  evict="$(eviction_count)"
+  if [[ "$evict" -gt 0 ]]; then
+    echo "  evictions    : ${evict} ⚠ (see ${LOG_DIR}/rotate.log)"
+  else
+    echo "  evictions    : 0"
+  fi
+}
+
+# vitals doctor: detect gaps in the timeline, surface parse errors, sanity-
+# check the most recent VALID record, and report sample.err size if non-empty.
+cmd_doctor() {
+  local issues=0
+  local today f
+  today="$(today_local)"
+  f="${RAW_DIR}/${today}.ndjson"
+
+  # Both LaunchAgents loaded?
+  for label in com.mac-vitals.sample com.mac-vitals.rotate; do
+    if ! agent_loaded "$label"; then
+      echo "✗ ${label} not loaded — run: vitals install"
+      issues=$((issues+1))
+    fi
+  done
+
+  # sample.err non-empty?
+  local err="${LOG_DIR}/sample.err"
+  if [[ -s "$err" ]]; then
+    local err_size err_age
+    err_size="$(/usr/bin/wc -c < "$err" | /usr/bin/tr -d ' ')"
+    err_age="$(( $(/bin/date +%s) - $(/usr/bin/stat -f %m "$err") ))"
+    echo "⚠ sample.err is ${err_size} bytes, last written ${err_age}s ago"
+    echo "  tail: $(/usr/bin/tail -1 "$err" 2>/dev/null)"
+    issues=$((issues+1))
+  fi
+
+  if [[ ! -f "$f" ]]; then
+    echo "ℹ no records for today (${today}) yet"
+    [[ "$issues" -eq 0 ]] && echo "✓ no issues detected" && return 0
+    return 1
+  fi
+
+  # `wc -l` only counts newline-terminated lines, so a torn final fragment
+  # (mid-write SIGKILL, power loss) is invisible to it. `awk 'END {print NR}'`
+  # counts every input record, including a non-newline-terminated final one.
+  # That gives us a meaningful "torn = total - valid" count even when the
+  # file ends without a trailing \n.
+  local total_lines valid_count
+  total_lines="$(/usr/bin/awk 'END {print NR}' < "$f")"
+  valid_count="$(read_log_safe "$f" | /usr/bin/awk 'END {print NR}')"
+  if [[ "$total_lines" -ne "$valid_count" ]]; then
+    local torn=$(( total_lines - valid_count ))
+    echo "⚠ ${torn} torn/invalid line(s) in today's file — run: vitals repair ${today}"
+    issues=$((issues+1))
+  fi
+
+  # Inspect the most recent VALID record (not just `tail -1` of the raw file).
+  local last_record
+  last_record="$(last_valid_record_today)"
+  if [[ -z "$last_record" ]]; then
+    echo "⚠ no parseable records yet today"
+    issues=$((issues+1))
+  else
+    local last_v last_sys_keys last_top_n
+    last_v="$(printf '%s' "$last_record" | jq -r '._v // "missing"' 2>/dev/null)"
+    if [[ "$last_v" == "missing" ]]; then
+      echo "⚠ most recent record missing _v field (pre-schema-versioning data)"
+      issues=$((issues+1))
+    elif [[ "$last_v" != "1" ]]; then
+      echo "ℹ schema version: ${last_v} (this binary expects v1)"
+    fi
+
+    last_sys_keys="$(printf '%s' "$last_record" | jq '(.sys | keys | length) // 0' 2>/dev/null || echo 0)"
+    if [[ "$last_sys_keys" -lt 5 ]]; then
+      echo "⚠ most recent record's sys block has only ${last_sys_keys} keys (macmon may be failing)"
+      issues=$((issues+1))
+    fi
+
+    last_top_n="$(printf '%s' "$last_record" | jq '.top_cpu | length' 2>/dev/null || echo 0)"
+    if [[ "$last_top_n" -lt 10 ]]; then
+      echo "⚠ most recent record has only ${last_top_n} top_cpu entries (top parsing may be degraded)"
+      issues=$((issues+1))
+    fi
+  fi
+
+  # Gap detection: scan only valid records.
+  local gaps
+  gaps="$(read_log_safe "$f" | jq -r '.ts' 2>/dev/null | /usr/bin/awk '
+    NR == 1 { prev = $0; next }
+    {
+      cmd_a = "/bin/date -u -j -f %Y-%m-%dT%H:%M:%SZ \"" prev "\" +%s 2>/dev/null"
+      cmd_a | getline a; close(cmd_a)
+      cmd_b = "/bin/date -u -j -f %Y-%m-%dT%H:%M:%SZ \"" $0   "\" +%s 2>/dev/null"
+      cmd_b | getline b; close(cmd_b)
+      gap = b - a
+      if (gap > 90) printf "  %s → %s (%ds gap)\n", prev, $0, gap
+      prev = $0
+    }
+  ')"
+  if [[ -n "$gaps" ]]; then
+    local gap_count
+    gap_count="$(printf '%s\n' "$gaps" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
+    echo "⚠ ${gap_count} gaps >90s detected today (likely sleep periods, but worth a glance):"
+    printf '%s\n' "$gaps" | head -5
+    [[ "$gap_count" -gt 5 ]] && echo "  ... ($((gap_count - 5)) more)"
+  fi
+
+  if [[ "$issues" -eq 0 ]]; then
+    echo "✓ no issues detected (${valid_count} valid records today)"
+  else
+    echo
+    echo "${issues} issue(s) detected"
+    return 1
+  fi
+}
+
+# vitals repair YYYY-MM-DD: rewrite a day's file dropping any line that is not
+# a parseable JSON object with required _v + ts fields.
+cmd_repair() {
+  local day="${1:-}"
+  if [[ -z "$day" ]]; then
+    echo "usage: vitals repair YYYY-MM-DD" >&2
+    exit 1
+  fi
+  local f="${RAW_DIR}/${day}.ndjson"
+  if [[ ! -f "$f" ]]; then
+    echo "no .ndjson file for ${day}" >&2
+    exit 1
+  fi
+
+  local tmp_good="${f}.tmp.good" tmp_broken="${RAW_DIR}/${day}.broken.ndjson"
+  : > "$tmp_good"
+  : > "$tmp_broken"
+
+  # `while IFS= read -r line` returns non-zero on EOF *or* on a final line
+  # without a trailing newline — meaning the partial last line gets silently
+  # dropped from the loop. The `|| [[ -n "$line" ]]` guard processes that
+  # last fragment so it's evaluated and (if torn) preserved in *.broken.ndjson.
+  local total=0 good=0 bad=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue   # skip empty lines (would be torn anyway)
+    total=$((total + 1))
+    if printf '%s' "$line" | jq -e 'type == "object" and has("_v") and has("ts")' >/dev/null 2>&1; then
+      printf '%s\n' "$line" >> "$tmp_good"
+      good=$((good + 1))
+    else
+      printf '%s\n' "$line" >> "$tmp_broken"
+      bad=$((bad + 1))
+    fi
+  done < "$f"
+
+  /bin/mv -f "$tmp_good" "$f"
+  if [[ "$bad" -eq 0 ]]; then
+    /bin/rm -f "$tmp_broken"
+    echo "✓ ${day}: ${total} records, all valid"
+  else
+    echo "⚠ ${day}: ${total} records → ${good} kept, ${bad} moved to $(basename "$tmp_broken")"
+  fi
+}
+
+cmd_tail() {
+  local today f
+  today="$(today_local)"
+  f="${RAW_DIR}/${today}.ndjson"
+  if [[ ! -f "$f" ]]; then
+    echo "no records yet for ${today}; waiting..."
+    while [[ ! -f "$f" ]]; do sleep 2; done
+  fi
+  /usr/bin/tail -f "$f"
+}
+
+cmd_fire() {
+  launchctl kickstart "gui/${UID_NUM}/com.mac-vitals.sample"
+  echo "fired. tail with: vitals tail"
+}
+
+cmd="${1:-help}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+  today|peaks|top-cpu|gpu|raw)
+    exec "${ROOT}/bin/query.sh" "$cmd" "$@"
+    ;;
+  status)     cmd_status ;;
+  doctor)     cmd_doctor ;;
+  repair)     cmd_repair "$@" ;;
+  tail)       cmd_tail ;;
+  fire)       cmd_fire ;;
+  sample)     exec "${ROOT}/bin/sample.sh" ;;
+  rotate)     exec "${ROOT}/bin/rotate.sh" ;;
+  install)
+    # Find install.sh: prefer the sibling-of-vitals path (running from a
+    # clone), otherwise read .installed-from in the runtime to locate the
+    # original clone, otherwise tell the user where to run it from.
+    if [[ -x "${ROOT}/install.sh" ]]; then
+      exec "${ROOT}/install.sh" "$@"
+    elif [[ -f "${DATA_DIR}/.installed-from" ]]; then
+      src_clone="$(/bin/cat "${DATA_DIR}/.installed-from")"
+      if [[ -x "${src_clone}/install.sh" ]]; then
+        exec "${src_clone}/install.sh" "$@"
+      else
+        echo "vitals: original clone at '${src_clone}' is gone." >&2
+        echo "       Re-clone mac-vitals and run ./install.sh from there." >&2
+        exit 1
+      fi
+    else
+      echo "vitals: install.sh not found." >&2
+      echo "       Run ./install.sh from a fresh mac-vitals clone." >&2
+      exit 1
+    fi
+    ;;
+  uninstall)
+    # uninstall.sh exists in both clone (source) and runtime (copy) — either
+    # works. ROOT points to whichever the user invoked vitals through.
+    if [[ -x "${ROOT}/uninstall.sh" ]]; then
+      exec "${ROOT}/uninstall.sh" "$@"
+    else
+      echo "vitals: uninstall.sh not found at ${ROOT}/uninstall.sh" >&2
+      exit 1
+    fi
+    ;;
+  help|-h|--help) usage ;;
+  *)
+    echo "vitals: unknown command '${cmd}' (try 'vitals help')" >&2
+    exit 1
+    ;;
+esac
