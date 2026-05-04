@@ -21,6 +21,11 @@ for arg in "$@"; do
       echo "usage: $0 [--no-macmon]"
       exit 0
       ;;
+    *)
+      echo "ERROR: unknown argument: $arg" >&2
+      echo "usage: $0 [--no-macmon]" >&2
+      exit 2
+      ;;
   esac
 done
 
@@ -41,6 +46,11 @@ if ! command -v jq >/dev/null 2>&1; then
 fi
 
 uid="$(id -u)"
+if [[ "$uid" == "0" ]]; then
+  echo "ERROR: do not run mac-vitals with sudo or as root." >&2
+  echo "       It installs per-user LaunchAgents and stores data under your user home." >&2
+  exit 1
+fi
 if ! launchctl print "gui/${uid}" >/dev/null 2>&1; then
   echo "ERROR: no GUI session for uid=${uid}. mac-vitals is a LaunchAgent and" >&2
   echo "       must be installed from a Terminal running inside the user's" >&2

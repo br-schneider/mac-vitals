@@ -14,10 +14,20 @@ for arg in "$@"; do
       echo "  --purge   also delete ~/Library/Application Support/MacVitals/"
       exit 0
       ;;
+    *)
+      echo "ERROR: unknown argument: $arg" >&2
+      echo "usage: $0 [--purge]" >&2
+      exit 2
+      ;;
   esac
 done
 
 uid="$(id -u)"
+if [[ "$uid" == "0" ]]; then
+  echo "ERROR: do not run mac-vitals uninstall with sudo or as root." >&2
+  echo "       It removes per-user LaunchAgents and data from your user home." >&2
+  exit 1
+fi
 RUNTIME="${HOME}/Library/Application Support/MacVitals"
 
 # 1. Bootout LaunchAgents and remove plists.
@@ -51,6 +61,11 @@ done
 
 # 3. Optionally remove the runtime + data dir.
 if (( PURGE )); then
+  expected="${HOME}/Library/Application Support/MacVitals"
+  if [[ -z "${HOME:-}" || "$RUNTIME" != "$expected" || "$RUNTIME" != */MacVitals ]]; then
+    echo "ERROR: refusing to purge unexpected runtime path: ${RUNTIME}" >&2
+    exit 1
+  fi
   /bin/rm -rf "${RUNTIME}"
   echo "Runtime + data directory removed."
 else

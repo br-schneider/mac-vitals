@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Two LaunchAgents, both `ProcessType=Background` with `ExitTimeOut`, `AbandonProcessGroup=false`, `LC_ALL=C`. No Nice / LowPriorityIO (redundant per `launchd.plist(5)`).
 - Stable runtime layout — install copies `bin/*` and `uninstall.sh` to `~/Library/Application Support/MacVitals/`, so monitoring continues even if the source clone is later moved or deleted.
 - File-permission discipline — `umask 077`, all data dirs `0700`, log files `0600`.
+- Root/sudo guardrails — install/uninstall refuse to run as root, and purge validates the exact runtime path before deleting data.
 - Smart symlink installer: identifies "ours" by a marker line in the dispatcher script, refuses to clobber unrelated tools at the same path.
 - Plist generation via pure zsh string substitution (no `sed`) with XML escaping of `&`, `<`, `>`, `"`, `'` before insertion. Safe against pathological characters in `${HOME}` or repo path; `plutil -lint` is run on every generated plist as a self-check.
 - Self-observability: `vitals doctor` reports gaps >90 s in today's timeline, schema-version drift, `sys`/`top_cpu` parse degradation, and a non-empty `sample.err`. `vitals repair YYYY-MM-DD` rewrites a day's file dropping invalid lines into `<day>.broken.ndjson`.

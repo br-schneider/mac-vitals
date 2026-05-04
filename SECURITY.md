@@ -23,5 +23,6 @@ mac-vitals is a **single-user, local-only** tool. Its threat model is:
 ## What mac-vitals does NOT do
 
 - It never asks for `sudo`. If you see it asking for an admin password, that's a bug — report it.
+- It refuses to install or uninstall when run as root; use it from your normal user account.
 - It does not contact any network service (no telemetry, no auto-updates, no bug reporting).
 - It does not modify anything outside `${HOME}/Library/{Application Support,LaunchAgents}/` and the user-writable bin directory it picks for the `vitals` symlink (`/opt/homebrew/bin`, `/usr/local/bin`, or `~/.local/bin`).

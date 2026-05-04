@@ -66,6 +66,7 @@ cd mac-vitals
 
 The installer:
 - Checks you're on macOS, has `jq`, has Homebrew (or `--no-macmon`).
+- Refuses to run as root / under `sudo`; mac-vitals is strictly per-user.
 - Detects whether you have an active GUI session (`bootstrap gui/<uid>` requires one).
 - Installs `macmon` if missing (sudo-free).
 - Notes whether `zstd` is available (recommended; falls back to `gzip` if not).
