@@ -94,10 +94,16 @@ git pull
 ```sh
 vitals status            # is it running? when was the last sample? how big is the data?
 vitals doctor            # check for gaps, parse errors, schema drift
-vitals today             # pretty-print today's records
 vitals tail              # follow today's log live
 vitals fire              # ask launchd to fire one sample now (debugging)
 
+vitals latest            # pretty-print the most recent sample (normalized units)
+vitals hot               # incident summary — last 1h: peaks, top offenders, latest
+vitals hot 6             # ... over the last 6 hours
+vitals pressure          # memory-focused view — last 24h: residents + growers
+vitals pressure 1        # ... over the last 1 hour
+
+vitals today             # raw JSON of today's records
 vitals peaks             # records where weighted CPU > 80%
 vitals peaks 0.6         # > 60%
 vitals top-cpu 7         # top processes by max CPU% over last 7 days

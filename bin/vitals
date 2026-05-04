@@ -29,8 +29,13 @@ vitals — minute-resolution macOS system metrics logger
 USAGE
   vitals <command> [args]
 
+DERIVED VIEWS
+  latest                pretty-print the most recent valid sample
+  hot [HOURS]           incident summary over the last N hours (default 1)
+  pressure [HOURS]      memory-focused view over the last N hours (default 24)
+
 QUERIES
-  today                 pretty-print today's records
+  today                 pretty-print today's records as JSON
   peaks [PCT]           records where weighted CPU > PCT (default 0.8)
   top-cpu [DAYS]        top processes by max CPU% over last N days (default 7)
   gpu [HOURS]           GPU power timeline last N hours (default 24)
@@ -142,7 +147,269 @@ last_valid_record_today() {
   read_log_safe "$f" | /usr/bin/tail -1
 }
 
+# Stream every valid record whose `.ts` is >= the given cutoff (UTC ISO 8601).
+# Raw files are named by local date, while `.ts` is UTC. Keep a one-local-day
+# safety margin when skipping old files so evening samples whose UTC date has
+# rolled over are still included, then jq filters the exact timestamp boundary.
+stream_window_iso() {
+  local cutoff_iso="$1"
+  local cutoff_local_day="" cutoff_epoch
+  if cutoff_epoch="$(/bin/date -u -j -f %Y-%m-%dT%H:%M:%SZ "$cutoff_iso" +%s 2>/dev/null)"; then
+    cutoff_local_day="$(/bin/date -r "$cutoff_epoch" -v-1d +%Y-%m-%d 2>/dev/null || true)"
+  fi
+  local -a files
+  files=( "${RAW_DIR}"/*.ndjson(N.) "${RAW_DIR}"/*.ndjson.gz(N.) "${RAW_DIR}"/*.ndjson.zst(N.) )
+  files=( "${(@on)files}" )
+  local f base
+  for f in "${files[@]}"; do
+    base="${f:t:r}"
+    base="${base%.ndjson}"   # strip .ndjson if .gz/.zst chained
+    [[ -n "$cutoff_local_day" && "$base" < "$cutoff_local_day" ]] && continue
+    read_log_safe "$f"
+  done | jq -c --arg cut "$cutoff_iso" 'select((.ts // "") >= $cut)'
+}
+
+# Validate a positive-integer HOURS arg (mirrors query.sh::is_positive_int).
+# Decimals fed to BSD `date -v-${N}H` silently fall back to "now", so reject
+# them at the boundary.
+hours_or_die() {
+  local h="$1" cmd="$2"
+  if [[ "$h" =~ ^[1-9][0-9]*$ ]]; then
+    return 0
+  fi
+  echo "${cmd}: HOURS must be a positive integer (got '$h')" >&2
+  echo "usage: vitals ${cmd} [HOURS]" >&2
+  exit 2
+}
+
 # ─── commands ──────────────────────────────────────────────────────────────
+
+# vitals latest: pretty-print the most recent valid record with normalized
+# units. Looks back up to 12h so it still works after a sleep across midnight
+# (today's file may be empty even though yesterday's has fresh data).
+cmd_latest() {
+  if [[ "$#" -ne 0 ]]; then
+    echo "usage: vitals latest" >&2
+    return 2
+  fi
+
+  local cutoff rec ts age_str
+  cutoff="$(/bin/date -u -v-12H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || /bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+  rec="$(stream_window_iso "$cutoff" | /usr/bin/tail -1)"
+  if [[ -z "$rec" ]]; then
+    echo "no valid records in the last 12h" >&2
+    return 1
+  fi
+  ts="$(printf '%s' "$rec" | jq -r '.ts // ""')"
+  age_str="age unknown"
+  if [[ -n "$ts" ]]; then
+    local last_epoch
+    if last_epoch="$(/bin/date -u -j -f %Y-%m-%dT%H:%M:%SZ "$ts" +%s 2>/dev/null)"; then
+      age_str="$(( $(/bin/date -u +%s) - last_epoch ))s ago"
+    fi
+  fi
+  printf '%s' "$rec" | jq -r --arg age "$age_str" '
+    def n(x): (x // 0);
+    def round1(x): ((n(x) * 10) | floor) / 10;
+    def gb(b): ((n(b) / 1073741824) * 10 | floor) / 10;
+    def pct01(x): (n(x) * 100 | floor);
+    def lpad(s; w): (("                    " + (s|tostring))[-w:]);
+    def rpad(s; w): ((s|tostring) + "                                                                ")[:w];
+
+    "sample \(.ts)  (\($age))",
+    "",
+    "system",
+    "  cpu  \(lpad(pct01(.sys.cpu_usage_pct); 4))%   power  cpu \(round1(.sys.cpu_power)) W   gpu \(round1(.sys.gpu_power)) W   ane \(round1(.sys.ane_power)) W   total \(round1(.sys.all_power)) W",
+    "  gpu  \(lpad(pct01((.sys.gpu_usage // [])[1]); 4))%   temp   cpu \(round1(.sys.temp.cpu_temp_avg)) °C   gpu \(round1(.sys.temp.gpu_temp_avg)) °C",
+    "",
+    "memory",
+    "  ram   \(lpad(gb(.sys.memory.ram_usage)|tostring; 5)) / \(gb(.sys.memory.ram_total)) GB" +
+      (if (.sys.memory.ram_total // 0) > 0
+       then "  (\(.sys.memory.ram_usage / .sys.memory.ram_total * 100 | floor)%)"
+       else "" end),
+    "  swap  \(lpad(gb(.sys.memory.swap_usage)|tostring; 5)) / \(gb(.sys.memory.swap_total)) GB" +
+      (if (.sys.memory.swap_total // 0) > 0
+       then "  (\(.sys.memory.swap_usage / .sys.memory.swap_total * 100 | floor)%)"
+       else "" end),
+    "",
+    "top cpu",
+    (.top_cpu[0:8][]? |
+      "  \(lpad(((.cpu * 10 | floor) / 10)|tostring; 5))%  \(rpad(.cmd; 38))  pid \(lpad(.pid|tostring; 6))  \(lpad((.mem_mb|floor)|tostring; 5)) MB"),
+    "",
+    "top mem",
+    (.top_mem[0:8][]? |
+      "  \(lpad((.mem_mb|floor)|tostring; 6)) MB  \(rpad(.cmd; 38))  pid \(lpad(.pid|tostring; 6))\(if .mem_trend == "+" then "  (growing)" elif .mem_trend == "-" then "  (shrinking)" else "" end)")
+  '
+}
+
+# vitals hot [HOURS]: incident-triage summary. Defaults to 1h because that's
+# when "what's happening right now" matters most; longer windows wash out
+# spikes via averaging. Pure aggregation over existing NDJSON.
+cmd_hot() {
+  if [[ "$#" -gt 1 ]]; then
+    echo "usage: vitals hot [HOURS]" >&2
+    return 2
+  fi
+
+  local hours="${1:-1}"
+  hours_or_die "$hours" hot
+  local cutoff
+  cutoff="$(/bin/date -u -v-"${hours}"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || /bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local recs count
+  recs="$(stream_window_iso "$cutoff")"
+  count="$(printf '%s' "$recs" | /usr/bin/awk 'END {print NR}')"
+  if [[ "$count" -eq 0 ]]; then
+    echo "no records in the last ${hours}h" >&2
+    return 1
+  fi
+  printf '%s\n' "$recs" | jq -s -r --arg hours "$hours" --argjson count "$count" '
+    def n(x): (x // 0);
+    def round1(x): ((n(x) * 10) | floor) / 10;
+    def gb(b): ((n(b) / 1073741824) * 10 | floor) / 10;
+    def pct01(x): (n(x) * 100 | floor);
+    def rpad(s; w): ((s|tostring) + "                                                                ")[:w];
+
+    # Find the sample whose `keyfn` is largest. Returns null if no sample has
+    # a value. Used to attribute peaks to a timestamp.
+    def peak_at(keyfn):
+      [.[] | {ts, v: keyfn}]
+      | map(select(.v != null))
+      | (if length == 0 then null
+         else max_by(.v) end);
+
+    . as $samples |
+
+    "incident summary — last \($hours)h  (\($count) samples)",
+    "",
+    "peaks",
+    (peak_at(.sys.cpu_usage_pct) |
+      if . == null then "  cpu        n/a"
+      else "  cpu        \(.v * 100 | floor)%       at \(.ts)"
+      end),
+    (peak_at((.sys.gpu_usage // [])[1]) |
+      if . == null then "  gpu        n/a"
+      else "  gpu        \(.v * 100 | floor)%       at \(.ts)"
+      end),
+    (peak_at(.sys.all_power) |
+      if . == null then "  power      n/a"
+      else "  power      \(((.v * 10)|floor)/10) W     at \(.ts)"
+      end),
+    (peak_at(.sys.temp.cpu_temp_avg) |
+      if . == null then "  cpu temp   n/a"
+      else "  cpu temp   \(((.v * 10)|floor)/10) °C    at \(.ts)"
+      end),
+    (peak_at(.sys.temp.gpu_temp_avg) |
+      if . == null then "  gpu temp   n/a"
+      else "  gpu temp   \(((.v * 10)|floor)/10) °C    at \(.ts)"
+      end),
+    (peak_at(.sys.memory.ram_usage) |
+      if . == null then "  ram        n/a"
+      else "  ram        \(((.v / 1073741824)*10|floor)/10) GB used  at \(.ts)"
+      end),
+    (peak_at(.sys.memory.swap_usage) |
+      if . == null then "  swap       n/a"
+      else "  swap       \(((.v / 1073741824)*10|floor)/10) GB used  at \(.ts)"
+      end),
+    "",
+    "top recurring cpu offenders",
+    # Frequency-weighted: distinct samples × max cpu seen. A 100% spike in one
+    # sample loses to a 30% process that sat in the top-15 every minute.
+    ([$samples[] as $sample | $sample.top_cpu[]? | . + {sample_ts: $sample.ts}]
+      | group_by(.cmd)
+      | map({cmd: .[0].cmd,
+             samples: ([.[].sample_ts] | unique | length),
+             appearances: length,
+             max_cpu: ((map(.cpu) | max) // 0),
+             avg_cpu: (((map(.cpu) | add) // 0) / length)})
+      | sort_by(- (.samples * .max_cpu))
+      | .[0:5][]
+      | "  \(rpad(.cmd; 40))  seen \(.samples)/\($count)  entries \(.appearances)  max \(((.max_cpu*10)|floor)/10)%  avg \(((.avg_cpu*10)|floor)/10)%"),
+    "",
+    "top mem residents",
+    ([$samples[] as $sample | $sample.top_mem[]? | . + {sample_ts: $sample.ts}]
+      | group_by(.cmd)
+      | map({cmd: .[0].cmd,
+             samples: ([.[].sample_ts] | unique | length),
+             appearances: length,
+             max_mb: ((map(.mem_mb) | max) // 0)})
+      | sort_by(- .max_mb)
+      | .[0:5][]
+      | "  \(rpad(.cmd; 40))  seen \(.samples)/\($count)  entries \(.appearances)  max \(.max_mb|floor) MB"),
+    "",
+    "latest sample",
+    ($samples[-1] |
+      "  \(.ts)  cpu \((.sys.cpu_usage_pct // 0)*100|floor)%  gpu \(((.sys.gpu_usage // [])[1] // 0)*100|floor)%  total \(((.sys.all_power // 0)*10|floor)/10) W  ram \((((.sys.memory.ram_usage // 0)/1073741824)*10|floor)/10) GB")
+  '
+}
+
+# vitals pressure [HOURS]: memory-focused view. Default 24h (memory pressure
+# tends to build slowly — wider window than `hot`). Surfaces residents and
+# growers separately because they answer different questions ("who is fat"
+# vs "who is leaking").
+cmd_pressure() {
+  if [[ "$#" -gt 1 ]]; then
+    echo "usage: vitals pressure [HOURS]" >&2
+    return 2
+  fi
+
+  local hours="${1:-24}"
+  hours_or_die "$hours" pressure
+  local cutoff
+  cutoff="$(/bin/date -u -v-"${hours}"H +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || /bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
+  local recs count
+  recs="$(stream_window_iso "$cutoff")"
+  count="$(printf '%s' "$recs" | /usr/bin/awk 'END {print NR}')"
+  if [[ "$count" -eq 0 ]]; then
+    echo "no records in the last ${hours}h" >&2
+    return 1
+  fi
+  printf '%s\n' "$recs" | jq -s -r --arg hours "$hours" --argjson count "$count" '
+    def gb(b): (((b // 0) / 1073741824) * 10 | floor) / 10;
+    def rpad(s; w): ((s|tostring) + "                                                                ")[:w];
+
+    . as $s |
+    ($s[-1]) as $latest |
+    ([$s[] | .sys.memory.ram_usage // 0] | max) as $peak_ram |
+    ([$s[] | .sys.memory.swap_usage // 0] | max) as $peak_swap |
+
+    "memory pressure — last \($hours)h  (\($count) samples)",
+    "",
+    "current",
+    "  ram   \(gb($latest.sys.memory.ram_usage)) / \(gb($latest.sys.memory.ram_total)) GB",
+    "  swap  \(gb($latest.sys.memory.swap_usage)) / \(gb($latest.sys.memory.swap_total)) GB",
+    "",
+    "peaks in window",
+    "  ram   \(($peak_ram/1073741824*10|floor)/10) GB",
+    "  swap  \(($peak_swap/1073741824*10|floor)/10) GB",
+    "",
+    "biggest mem residents",
+    ([$s[] as $sample | $sample.top_mem[]? | . + {sample_ts: $sample.ts}]
+      | group_by(.cmd)
+      | map({cmd: .[0].cmd,
+             samples: ([.[].sample_ts] | unique | length),
+             appearances: length,
+             max_mb: ((map(.mem_mb) | max) // 0),
+             avg_mb: (((map(.mem_mb) | add) // 0) / length)})
+      | sort_by(- .max_mb)
+      | .[0:10][]
+      | "  \(rpad(.cmd; 40))  seen \(.samples)/\($count)  entries \(.appearances)  max \(.max_mb|floor) MB  avg \(.avg_mb|floor) MB"),
+    "",
+    "growing most often",
+    # mem_trend == "+" is the per-process growing/shrinking marker top(1) prints
+    # when a process used more memory in this sample than the previous one.
+    # Frequent "+" = steadily climbing, which is the leak signature.
+    ([$s[] as $sample | $sample.top_mem[]? | select(.mem_trend == "+") | . + {sample_ts: $sample.ts}]
+      | group_by(.cmd)
+      | map({cmd: .[0].cmd,
+             growth_samples: ([.[].sample_ts] | unique | length),
+             growths: length})
+      | sort_by(- .growths)
+      | if length == 0 then "  none observed"
+        else .[0:5][]
+        | "  \(rpad(.cmd; 40))  grew in \(.growth_samples) of \($count) samples  entries \(.growths)"
+        end)
+  '
+}
 
 cmd_status() {
   echo "agent state:"
@@ -153,7 +420,11 @@ cmd_status() {
   today="$(today_local)"
   f="${RAW_DIR}/${today}.ndjson"
   if [[ -f "$f" ]]; then
-    records="$(/usr/bin/wc -l < "$f" | /usr/bin/tr -d ' ')"
+    # Count VALID records to match `vitals doctor`. `wc -l` counts only
+    # newline-terminated lines (so it under-counts a torn final fragment) AND
+    # over-counts torn lines that happen to end in \n. read_log_safe filters
+    # to parseable JSON objects only.
+    records="$(read_log_safe "$f" | /usr/bin/awk 'END {print NR}')"
     last_record="$(last_valid_record_today)"
     if [[ -n "$last_record" ]]; then
       last_ts="$(printf '%s' "$last_record" | jq -r '.ts // ""' 2>/dev/null)"
@@ -366,6 +637,9 @@ case "$cmd" in
     ;;
   status)     cmd_status ;;
   doctor)     cmd_doctor ;;
+  latest)     cmd_latest "$@" ;;
+  hot)        cmd_hot "$@" ;;
+  pressure)   cmd_pressure "$@" ;;
   repair)     cmd_repair "$@" ;;
   tail)       cmd_tail ;;
   fire)       cmd_fire ;;

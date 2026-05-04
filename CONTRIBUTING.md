@@ -44,7 +44,7 @@ sleep 75
 vitals status          # both agents should be loaded; records >= 1
 vitals doctor          # should report no issues
 vitals fire            # writes a sample on demand
-vitals today | jq -s 'length'   # at least 1
+vitals today | jq 'length'      # at least 1 (today already prints an array)
 ./uninstall.sh
 ```
 
