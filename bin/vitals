@@ -465,6 +465,7 @@ cmd_status() {
 # check the most recent VALID record, and report sample.err size if non-empty.
 cmd_doctor() {
   local issues=0
+  local warnings=0
   local today f
   today="$(today_local)"
   f="${RAW_DIR}/${today}.ndjson"
@@ -552,6 +553,7 @@ cmd_doctor() {
     }
   ')"
   if [[ -n "$gaps" ]]; then
+    warnings=$((warnings+1))
     local gap_count
     gap_count="$(printf '%s\n' "$gaps" | /usr/bin/wc -l | /usr/bin/tr -d ' ')"
     echo "⚠ ${gap_count} gaps >90s detected today (likely sleep periods, but worth a glance):"
@@ -560,7 +562,11 @@ cmd_doctor() {
   fi
 
   if [[ "$issues" -eq 0 ]]; then
-    echo "✓ no issues detected (${valid_count} valid records today)"
+    if [[ "$warnings" -gt 0 ]]; then
+      echo "✓ no parse/schema issues detected (${valid_count} valid records today; ${warnings} warning(s))"
+    else
+      echo "✓ no issues detected (${valid_count} valid records today)"
+    fi
   else
     echo
     echo "${issues} issue(s) detected"

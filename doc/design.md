@@ -82,6 +82,10 @@ Every record carries `_v: 1`. The schema can evolve (new macmon fields, addition
 
 This makes numeric filtering and threshold comparisons trivial in jq, instead of forcing every query to parse a string suffix.
 
+## Process names and privacy
+
+macOS `top` can truncate the COMMAND column (`Slack Helper (Re`, `Google Chrome He`, etc.). For app-bundle helpers, `sample.sh` does a best-effort cleanup by asking `ps -p <pid> -o command=` for the executable path and storing only the executable basename, such as `Slack Helper (Renderer)`. It deliberately does **not** store the full argv string, because browser helpers and developer tools often include URLs, file paths, project names, or other sensitive context in command-line arguments. If `ps` fails or the process exits between `top` and `ps`, the original `top` command is kept.
+
 ## Self-observability
 
 `vitals doctor` checks: both LaunchAgents loaded, `sample.err` size and last-write age, schema version on the most recent record, `sys` block has at least 5 keys (catches macmon failures), `top_cpu` has at least 10 entries (catches `top` parse degradation), and gaps >90s in today's timeline (sleep periods are usually longer than this; a 91s gap is more interesting than a 6-hour one).

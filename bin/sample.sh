@@ -65,9 +65,37 @@ extract_top() {
   '
 }
 
+# Best-effort name cleanup for GUI app helpers. macOS top truncates COMMAND,
+# but `ps -o command=` usually has the executable path. Keep only the
+# executable basename, never full argv, so we improve attribution without
+# logging URLs, file paths, or other command-line payloads.
+display_name_for_pid() {
+  local pid="$1" fallback="$2" cmdline bundle name
+  cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null | /usr/bin/head -n 1)" || cmdline=""
+  if [[ "$cmdline" == /* && "$cmdline" == *"/Contents/MacOS/"* ]]; then
+    bundle="${cmdline%%/Contents/MacOS/*}"
+    name="${bundle:t}"
+    name="${name%.app}"
+    if [[ -n "$name" ]]; then
+      printf '%s\n' "$name"
+      return
+    fi
+  fi
+  printf '%s\n' "$fallback"
+}
+
+enrich_top_names() {
+  local pid cmd cpu mem trend enriched
+  while IFS=$'\t' read -r pid cmd cpu mem trend; do
+    [[ -z "$pid" ]] && continue
+    enriched="$(display_name_for_pid "$pid" "$cmd")"
+    printf "%s\t%s\t%s\t%s\t%s\n" "$pid" "$enriched" "$cpu" "$mem" "$trend"
+  done
+}
+
 # ─── per-process CPU (top -l 2 -s 1: parse 2nd sample for valid CPU%) ──────
 top_cpu_raw="$(/usr/bin/top -l 2 -s 1 -n 15 -o cpu -stats pid,command,cpu,mem 2>/dev/null)" || top_cpu_raw=""
-top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 | jq -R -s '
+top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 | enrich_top_names | jq -R -s '
   split("\n") | map(select(length>0) | split("\t") |
     {pid:    (.[0]|tonumber? // 0),
      cmd:    (.[1] // ""),
@@ -78,7 +106,7 @@ top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 | jq -R -s '
 
 # ─── per-process MEM (top -l 1: cpu invalid here, so we omit it) ───────────
 top_mem_raw="$(/usr/bin/top -l 1 -n 10 -o mem -stats pid,command,cpu,mem 2>/dev/null)" || top_mem_raw=""
-top_mem="$(printf '%s\n' "$top_mem_raw" | extract_top 1 | jq -R -s '
+top_mem="$(printf '%s\n' "$top_mem_raw" | extract_top 1 | enrich_top_names | jq -R -s '
   split("\n") | map(select(length>0) | split("\t") |
     {pid:    (.[0]|tonumber? // 0),
      cmd:    (.[1] // ""),

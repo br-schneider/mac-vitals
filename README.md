@@ -44,7 +44,7 @@ vitals peaks 0.7
 }
 ```
 
-`sys` comes from [macmon](https://github.com/vladkens/macmon) (sudo-free Apple Silicon power/util/temps via private IOKit). `top_cpu` is a real-time delta read (uses `top -l 2 -s 1` because `top -l 1`'s per-process CPU% is invalid). `top_mem` is a snapshot. `mem_mb` is parsed numeric (MB), `mem_trend` is top's `+`/`-` growing/shrinking indicator.
+`sys` comes from [macmon](https://github.com/vladkens/macmon) (sudo-free Apple Silicon power/util/temps via private IOKit). `top_cpu` is a real-time delta read (uses `top -l 2 -s 1` because `top -l 1`'s per-process CPU% is invalid). `top_mem` is a snapshot. `cmd` comes from `top`, with a best-effort `ps` basename cleanup for macOS app helpers so names like `Slack Helper (Renderer)` do not get truncated; full command-line arguments are never stored. `mem_mb` is parsed numeric (MB), `mem_trend` is top's `+`/`-` growing/shrinking indicator.
 
 ## Storage
 

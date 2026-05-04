@@ -93,6 +93,7 @@ cmd="${1:-today}"
 
 case "$cmd" in
   today)
+    [[ "$#" -le 1 ]] || usage_error "today: takes no arguments"
     today="$(/bin/date +%Y-%m-%d)"
     f="${RAW_DIR}/${today}.ndjson"
     if [[ -f "$f" ]]; then
@@ -105,6 +106,7 @@ case "$cmd" in
     ;;
 
   peaks)
+    [[ "$#" -le 2 ]] || usage_error "peaks: too many arguments"
     pct="${2:-0.8}"
     is_number "$pct" || usage_error "peaks: PCT must be numeric (got '$pct'), e.g. 0.8"
     stream_all | jq -c --argjson pct "$pct" '
@@ -113,18 +115,21 @@ case "$cmd" in
     ;;
 
   top-cpu)
+    [[ "$#" -le 2 ]] || usage_error "top-cpu: too many arguments"
     days="${2:-7}"
     is_positive_int "$days" || usage_error "top-cpu: DAYS must be a positive integer (got '$days'), e.g. 7"
     stream_days "$days" | jq -s '
-      [.[] | .top_cpu[]?] |
+      [.[] as $sample | $sample.top_cpu[]? | . + {sample_ts: $sample.ts}] |
       group_by(.cmd) |
       map({cmd: .[0].cmd,
            max_cpu: (map(.cpu) | max),
-           samples: length}) |
+           samples: ([.[].sample_ts] | unique | length),
+           entries: length}) |
       sort_by(-.max_cpu) | .[0:20]'
     ;;
 
   gpu)
+    [[ "$#" -le 2 ]] || usage_error "gpu: too many arguments"
     hours="${2:-24}"
     is_positive_int "$hours" || usage_error "gpu: HOURS must be a positive integer (got '$hours'), e.g. 24"
     days="$(( (hours + 23) / 24 ))"
@@ -138,6 +143,7 @@ case "$cmd" in
     ;;
 
   raw)
+    [[ "$#" -le 1 ]] || usage_error "raw: takes no arguments"
     stream_all
     ;;
 
