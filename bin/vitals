@@ -112,7 +112,9 @@ cap_mb() {
 eviction_count() {
   local f="${LOG_DIR}/rotate.log"
   if [[ -f "$f" ]]; then
-    /usr/bin/grep -c '^.* rotate: evicted ' "$f" 2>/dev/null || echo 0
+    # grep -c always prints a count to stdout (including 0); exit status is
+    # non-zero on no matches, which is fine — we only consume stdout.
+    /usr/bin/grep -c '^.* rotate: evicted ' "$f" 2>/dev/null || true
   else
     echo 0
   fi
