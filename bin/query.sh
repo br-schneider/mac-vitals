@@ -119,7 +119,10 @@ case "$cmd" in
     days="${2:-7}"
     is_positive_int "$days" || usage_error "top-cpu: DAYS must be a positive integer (got '$days'), e.g. 7"
     stream_days "$days" | jq -s '
-      [.[] as $sample | $sample.top_cpu[]? | . + {sample_ts: $sample.ts}] |
+      [.[] as $sample
+        | $sample.top_cpu[]?
+        | select((.cpu // 0) >= 0 and (.cpu // 0) <= 6400)
+        | . + {sample_ts: $sample.ts}] |
       group_by(.cmd) |
       map({cmd: .[0].cmd,
            max_cpu: (map(.cpu) | max),

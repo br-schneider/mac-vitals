@@ -70,8 +70,8 @@ The installer:
 - Detects whether you have an active GUI session (`bootstrap gui/<uid>` requires one).
 - Installs `macmon` if missing (sudo-free).
 - Notes whether `zstd` is available (recommended; falls back to `gzip` if not).
-- Creates `~/Library/Application Support/MacVitals/{bin,raw,logs}/` (mode 0700, owner-only).
-- **Copies `bin/*` and `uninstall.sh` into the runtime dir.** The LaunchAgents reference those copies, so monitoring keeps working even if the source clone is later moved or deleted.
+- Creates `~/Library/Application Support/MacVitals/{bin,lib,raw,logs}/` (mode 0700, owner-only).
+- **Copies `bin/*`, `lib/extract-top.awk`, and `uninstall.sh` into the runtime dir.** The LaunchAgents reference those copies, so monitoring keeps working even if the source clone is later moved or deleted. `bin/sample.sh` looks up `lib/extract-top.awk` relative to its own directory, so the lib file has to travel with it.
 - Writes `~/Library/LaunchAgents/com.mac-vitals.{sample,rotate}.plist` (mode 0600).
 - Loads them via `launchctl bootstrap`.
 - Drops a `vitals` symlink into `/opt/homebrew/bin` (or `/usr/local/bin`, or `~/.local/bin`). Refuses to clobber an existing `vitals` that isn't ours.

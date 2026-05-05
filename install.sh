@@ -85,9 +85,10 @@ fi
 
 RUNTIME="${HOME}/Library/Application Support/MacVitals"
 RUNTIME_BIN="${RUNTIME}/bin"
+RUNTIME_LIB="${RUNTIME}/lib"
 
-mkdir -p "${RUNTIME_BIN}" "${RUNTIME}/raw" "${RUNTIME}/logs"
-/bin/chmod 700 "${RUNTIME}" "${RUNTIME_BIN}" "${RUNTIME}/raw" "${RUNTIME}/logs"
+mkdir -p "${RUNTIME_BIN}" "${RUNTIME_LIB}" "${RUNTIME}/raw" "${RUNTIME}/logs"
+/bin/chmod 700 "${RUNTIME}" "${RUNTIME_BIN}" "${RUNTIME_LIB}" "${RUNTIME}/raw" "${RUNTIME}/logs"
 
 # Pre-touch log files so first `tail -f` doesn't fail; chmod 600 so even if
 # the parent dir's mode ever loosens, contents stay private.
@@ -102,8 +103,12 @@ for src in "${HERE}/bin/sample.sh" "${HERE}/bin/rotate.sh" \
            "${HERE}/bin/query.sh"  "${HERE}/bin/vitals"; do
   /bin/cp -p "$src" "${RUNTIME_BIN}/"
 done
+# bin/sample.sh resolves lib/extract-top.awk relative to itself (${0:A:h:h}/lib/),
+# so the awk file must travel with the runtime copy.
+/bin/cp -p "${HERE}/lib/extract-top.awk" "${RUNTIME_LIB}/"
 /bin/cp -p "${HERE}/uninstall.sh" "${RUNTIME}/uninstall.sh"
 /bin/chmod 700 "${RUNTIME_BIN}"/* "${RUNTIME}/uninstall.sh"
+/bin/chmod 600 "${RUNTIME_LIB}"/*
 
 # Record the source clone path so `vitals install` (e.g. for upgrades) can
 # locate this script later.

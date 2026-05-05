@@ -11,6 +11,9 @@ RAW_DIR="${DATA_DIR}/raw"
 LOG_DIR="${DATA_DIR}/logs"
 mkdir -p "${RAW_DIR}" "${LOG_DIR}"
 
+REPO_ROOT="${0:A:h:h}"
+EXTRACT_TOP_AWK="${REPO_ROOT}/lib/extract-top.awk"
+
 ts="$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
 day="$(/bin/date +%Y-%m-%d)"   # local-time filename to match rotate's local-time schedule
 out="${RAW_DIR}/${day}.ndjson"
@@ -30,39 +33,16 @@ if command -v macmon >/dev/null 2>&1; then
 fi
 
 # ─── per-process awk extractor ──────────────────────────────────────────────
-# `top -stats pid,command,cpu,mem` columns: PID | COMMAND | %CPU | MEM
-# COMMAND may contain spaces ("Google Chrome Helper (GPU)") so we read CPU/MEM
-# as the last two whitespace-delimited fields and reconstruct command from
-# everything between PID and CPU. MEM is "<num><unit>[+|-]" where unit ∈
-# {B,K,M,G,T}; we parse it into (mem_mb: number, mem_trend: "+"|"-"|"").
+# Awk program lives in lib/extract-top.awk so it can be unit-tested in
+# isolation. cap_cpu=1 drops bogus CPU values (set for the top_cpu pass);
+# cap_cpu=0 preserves rows regardless of CPU column (set for the top_mem pass,
+# where the CPU column is invalid in `top -l 1` and shouldn't gate memory
+# attribution).
 extract_top() {
-  local sample_marker="$1"   # 1 or 2 (which top sample to read)
-  /usr/bin/awk -v marker="$sample_marker" '
-    BEGIN { p = 0 }
-    /^PID/ { p++; next }
-    p == marker && $1 ~ /^[0-9]+$/ {
-      pid = $1
-      cpu = $(NF-1); sub(/%$/, "", cpu)
-      mem_str = $NF
-      cmd = $2
-      for (i = 3; i <= NF - 2; i++) cmd = cmd " " $i
-
-      # parse mem: <num><unit>[+|-]
-      trend = ""
-      mlen = length(mem_str)
-      last = (mlen > 0) ? substr(mem_str, mlen, 1) : ""
-      if (last == "+" || last == "-") { trend = last; mem_str = substr(mem_str, 1, mlen-1); mlen-- }
-      unit = (mlen > 0) ? substr(mem_str, mlen, 1) : ""
-      num  = (mlen > 1) ? substr(mem_str, 1, mlen-1) + 0 : 0
-      if      (unit == "K") mb = num / 1024.0
-      else if (unit == "M") mb = num
-      else if (unit == "G") mb = num * 1024
-      else if (unit == "T") mb = num * 1024 * 1024
-      else if (unit == "B") mb = num / (1024.0 * 1024.0)
-      else                  mb = 0
-      printf "%s\t%s\t%s\t%.6g\t%s\n", pid, cmd, cpu, mb, trend
-    }
-  '
+  local sample_marker="$1"        # 1 or 2 (which top sample to read)
+  local cap_cpu="${2:-0}"         # "1" → filter implausible CPU rows
+  /usr/bin/awk -v marker="$sample_marker" -v cap_cpu="$cap_cpu" -v cpu_max=6400 \
+    -f "$EXTRACT_TOP_AWK"
 }
 
 # Best-effort name cleanup for GUI app helpers. macOS top truncates COMMAND,
@@ -95,7 +75,7 @@ enrich_top_names() {
 
 # ─── per-process CPU (top -l 2 -s 1: parse 2nd sample for valid CPU%) ──────
 top_cpu_raw="$(/usr/bin/top -l 2 -s 1 -n 15 -o cpu -stats pid,command,cpu,mem 2>/dev/null)" || top_cpu_raw=""
-top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 | enrich_top_names | jq -R -s '
+top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 1 | enrich_top_names | jq -R -s '
   split("\n") | map(select(length>0) | split("\t") |
     {pid:    (.[0]|tonumber? // 0),
      cmd:    (.[1] // ""),

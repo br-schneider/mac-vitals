@@ -314,7 +314,10 @@ cmd_hot() {
     "top recurring cpu offenders",
     # Frequency-weighted: distinct samples × max cpu seen. A 100% spike in one
     # sample loses to a 30% process that sat in the top-15 every minute.
-    ([$samples[] as $sample | $sample.top_cpu[]? | . + {sample_ts: $sample.ts}]
+    ([$samples[] as $sample
+        | $sample.top_cpu[]?
+        | select((.cpu // 0) >= 0 and (.cpu // 0) <= 6400)
+        | . + {sample_ts: $sample.ts}]
       | group_by(.cmd)
       | map({cmd: .[0].cmd,
              samples: ([.[].sample_ts] | unique | length),
