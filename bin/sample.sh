@@ -13,6 +13,8 @@ mkdir -p "${RAW_DIR}" "${LOG_DIR}"
 
 REPO_ROOT="${0:A:h:h}"
 EXTRACT_TOP_AWK="${REPO_ROOT}/lib/extract-top.awk"
+ETIME_TO_SECONDS_AWK="${REPO_ROOT}/lib/etime-to-seconds.awk"
+ENRICH_PROCESS_INFO_AWK="${REPO_ROOT}/lib/enrich-process-info.awk"
 
 ts="$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
 day="$(/bin/date +%Y-%m-%d)"   # local-time filename to match rotate's local-time schedule
@@ -45,53 +47,99 @@ extract_top() {
     -f "$EXTRACT_TOP_AWK"
 }
 
-# Best-effort name cleanup for GUI app helpers. macOS top truncates COMMAND,
-# but `ps -o command=` usually has the executable path. Keep only the
-# executable basename, never full argv, so we improve attribution without
-# logging URLs, file paths, or other command-line payloads.
-display_name_for_pid() {
-  local pid="$1" fallback="$2" cmdline bundle name
-  cmdline="$(/bin/ps -p "$pid" -o command= 2>/dev/null | /usr/bin/head -n 1)" || cmdline=""
-  if [[ "$cmdline" == /* && "$cmdline" == *"/Contents/MacOS/"* ]]; then
-    bundle="${cmdline%%/Contents/MacOS/*}"
-    name="${bundle:t}"
-    name="${name%.app}"
-    if [[ -n "$name" ]]; then
-      printf '%s\n' "$name"
-      return
-    fi
-  fi
-  printf '%s\n' "$fallback"
-}
+# Enrich the 5-col TSV from extract_top with two additional fields:
+#   age_s     process age in seconds (parsed from `ps -o etime=`)
+#   ppid_cmd  parent process command basename (with .app bundle cleanup)
+#
+# Also normalises the `cmd` column itself by replacing top's truncated
+# COMMAND (e.g. "Slack Helper (Re") with the bundle name from ps (e.g.
+# "Slack Helper") when the process is an .app bundle helper. This was
+# previously done by display_name_for_pid via one `ps` call per top PID;
+# here we batch all the ps calls into two, regardless of N:
+#
+#   1. `ps -p PID1,…,PIDN -o pid=,ppid=,etime=,command=`  — for the top PIDs
+#   2. `ps -p PPID1,…       -o pid=,command=`               — for unique parents
+#
+# Privacy boundary (see doc/design.md "Process names and privacy"): we read
+# argv[0] (the executable path) and ps's etime/ppid only. We DO NOT read
+# argv[1..n], so URLs, file paths, project names, and other command-line
+# payloads stay out of the log. Parent identity is also basename-only.
+#
+# Race: a PID may exit between top and our ps call. When that happens
+# the ps row is missing → age_s="" and ppid_cmd="" propagate through.
+# That's the "short-lived" signal: it tells consumers the process existed
+# for <~1s during the top sample. We don't conflate it with age_s=0
+# (which is a legit value for a process that started this same second).
+enrich_with_ps_data() {
+  local tsv pids pidinfo ppids ppinfo
+  tsv="$(/bin/cat)"
+  [[ -z "$tsv" ]] && return 0
 
-enrich_top_names() {
-  local pid cmd cpu mem trend enriched
-  while IFS=$'\t' read -r pid cmd cpu mem trend; do
-    [[ -z "$pid" ]] && continue
-    enriched="$(display_name_for_pid "$pid" "$cmd")"
-    printf "%s\t%s\t%s\t%s\t%s\n" "$pid" "$enriched" "$cpu" "$mem" "$trend"
-  done
+  # Collect every numeric first-column value (PIDs) as a comma list.
+  pids="$(printf '%s\n' "$tsv" | /usr/bin/awk -F'\t' '$1 ~ /^[0-9]+$/ {print $1}' \
+            | /usr/bin/paste -sd, -)"
+  if [[ -z "$pids" ]]; then
+    printf '%s\n' "$tsv"
+    return 0
+  fi
+
+  # Pass 1: one ps for everything we need about the top PIDs.
+  pidinfo="$(/bin/ps -p "$pids" -o pid=,ppid=,etime=,command= 2>/dev/null)" || pidinfo=""
+
+  # Unique parent PIDs from pass 1 (column 2 after leading whitespace).
+  ppids="$(printf '%s\n' "$pidinfo" | /usr/bin/awk '$2 ~ /^[0-9]+$/ {print $2}' \
+            | /usr/bin/sort -u \
+            | /usr/bin/paste -sd, -)"
+
+  # Pass 2: command lookup for parents. Skip the call if there are no PPIDs.
+  ppinfo=""
+  if [[ -n "$ppids" ]]; then
+    ppinfo="$(/bin/ps -p "$ppids" -o pid=,command= 2>/dev/null)" || ppinfo=""
+  fi
+
+  # BSD awk's -v rejects literal newlines in values, so pack newlines into
+  # ASCII 0x1F (Unit Separator). The enrich script splits on 0x1F. 0x1F
+  # cannot appear in ps output, so the encoding is lossless. tr is used
+  # rather than ${var//$'\n'/$'\037'} because zsh's parameter expansion
+  # does NOT re-evaluate ANSI-C quoting inside the replacement field.
+  local pidinfo_packed ppinfo_packed
+  pidinfo_packed="$(printf '%s' "$pidinfo" | /usr/bin/tr '\n' '\037')"
+  ppinfo_packed="$(printf '%s' "$ppinfo"  | /usr/bin/tr '\n' '\037')"
+
+  printf '%s\n' "$tsv" | /usr/bin/awk \
+    -v pidinfo="$pidinfo_packed" \
+    -v ppinfo="$ppinfo_packed" \
+    -f "$ETIME_TO_SECONDS_AWK" \
+    -f "$ENRICH_PROCESS_INFO_AWK"
 }
 
 # ─── per-process CPU (top -l 2 -s 1: parse 2nd sample for valid CPU%) ──────
+# 7-col TSV from enrich_with_ps_data: pid, cmd, cpu, mem_mb, mem_trend, age_s, ppid_cmd.
+# age_s is integer-or-empty: empty means the PID exited between top and ps
+# ("short-lived" signal — distinct from age_s=0, which is a legit
+# just-started value). We map empty → null so consumers can `select(.age_s == null)`.
 top_cpu_raw="$(/usr/bin/top -l 2 -s 1 -n 15 -o cpu -stats pid,command,cpu,mem 2>/dev/null)" || top_cpu_raw=""
-top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 1 | enrich_top_names | jq -R -s '
+top_cpu="$(printf '%s\n' "$top_cpu_raw" | extract_top 2 1 | enrich_with_ps_data | jq -R -s '
   split("\n") | map(select(length>0) | split("\t") |
-    {pid:    (.[0]|tonumber? // 0),
-     cmd:    (.[1] // ""),
-     cpu:    (.[2]|tonumber? // 0),
-     mem_mb: (.[3]|tonumber? // 0),
-     mem_trend: (.[4] // "")})
+    {pid:       (.[0]|tonumber? // 0),
+     cmd:       (.[1] // ""),
+     cpu:       (.[2]|tonumber? // 0),
+     mem_mb:    (.[3]|tonumber? // 0),
+     mem_trend: (.[4] // ""),
+     age_s:     (.[5]|tonumber?),
+     ppid_cmd:  (.[6] // "")})
 ')" || top_cpu='[]'
 
 # ─── per-process MEM (top -l 1: cpu invalid here, so we omit it) ───────────
 top_mem_raw="$(/usr/bin/top -l 1 -n 10 -o mem -stats pid,command,cpu,mem 2>/dev/null)" || top_mem_raw=""
-top_mem="$(printf '%s\n' "$top_mem_raw" | extract_top 1 | enrich_top_names | jq -R -s '
+top_mem="$(printf '%s\n' "$top_mem_raw" | extract_top 1 | enrich_with_ps_data | jq -R -s '
   split("\n") | map(select(length>0) | split("\t") |
-    {pid:    (.[0]|tonumber? // 0),
-     cmd:    (.[1] // ""),
-     mem_mb: (.[3]|tonumber? // 0),
-     mem_trend: (.[4] // "")})
+    {pid:       (.[0]|tonumber? // 0),
+     cmd:       (.[1] // ""),
+     mem_mb:    (.[3]|tonumber? // 0),
+     mem_trend: (.[4] // ""),
+     age_s:     (.[5]|tonumber?),
+     ppid_cmd:  (.[6] // "")})
 ')" || top_mem='[]'
 
 # ─── parse-degradation heartbeat ────────────────────────────────────────────

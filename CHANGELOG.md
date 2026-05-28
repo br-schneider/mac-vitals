@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added — per-process observability
+- Every `top_cpu[]` and `top_mem[]` row now carries `age_s` (seconds since the process started, from `ps -o etime=`) and `ppid_cmd` (parent process command basename, with the same `.app/Contents/MacOS/` cleanup applied as for the process's own cmd). Distinguishes a transient build script (`node, age_s: 4, ppid_cmd: "npm"`) from a long-running dev server (`node, age_s: 64822, ppid_cmd: "Zed"`) when the cmd itself is just `node`. `age_s: null` is the explicit "process exited between top and ps" signal (short-lived); `0` remains the legitimate value for a process started this same second. Argv is still never stored — see `doc/design.md` "Process names and privacy" for the boundary.
+- `bin/sample.sh` enrichment batched into two `ps` calls per sample, down from one per top PID. `display_name_for_pid` is gone — replaced by `enrich_with_ps_data`.
+- `lib/etime-to-seconds.awk` — function-only library that parses BSD `[D-][HH:]MM:SS` strings into integer seconds (empty string for unparseable, never `0`).
+- `lib/enrich-process-info.awk` — merges the two ps outputs into the per-process TSV before it becomes JSON. Newlines in ps output are packed to ASCII `0x1F` before passing to awk's `-v` because BSD awk's `-v` rejects literal newlines.
+- `tests/test-etime-to-seconds.sh` and `tests/test-enrich-process-info.sh` cover the new parsers, including the short-lived case (PID missing from ps), the .app helper case (paths with spaces), and the login-shell case (argv[0] prefixed with `-`).
+- `vitals latest` now appends `<age>  via <parent>` to each top_cpu/top_mem row, or `short-lived` when age is unknown.
+- `install.sh` copies the two new awk libs into the runtime; `tests/test-runtime-layout.sh` catches future omissions automatically by scraping `${REPO_ROOT}/` references out of sample.sh.
+
 ### Added
 - Initial public release. Minute-resolution metrics logger driven by launchd:
   - `bin/sample.sh` — captures system metrics via [macmon](https://github.com/vladkens/macmon) (sudo-free Apple Silicon CPU/GPU/ANE) and per-process metrics via `top` (top 15 by CPU using `top -l 2 -s 1`, top 10 by memory using `top -l 1`). Writes one NDJSON record per minute with schema `_v: 1`.

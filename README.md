@@ -35,16 +35,16 @@ vitals peaks 0.7
                "swap_total": 4294967296,  "swap_usage": 3518824448}
   },
   "top_cpu": [
-    {"pid": 4421, "cmd": "Chrome Helper (Renderer)", "cpu": 14.2, "mem_mb": 412, "mem_trend": "+"},
-    {"pid": 612,  "cmd": "WindowServer",            "cpu":  6.8, "mem_mb": 298, "mem_trend": "-"}
+    {"pid": 4421, "cmd": "Chrome Helper (Renderer)", "cpu": 14.2, "mem_mb": 412,  "mem_trend": "+", "age_s": 6321,  "ppid_cmd": "Google Chrome"},
+    {"pid": 612,  "cmd": "WindowServer",             "cpu":  6.8, "mem_mb": 298,  "mem_trend": "-", "age_s": 86400, "ppid_cmd": "launchd"}
   ],
   "top_mem": [
-    {"pid": 1023, "cmd": "Slack Helper",            "mem_mb": 1421, "mem_trend": ""}
+    {"pid": 1023, "cmd": "Slack Helper",             "mem_mb": 1421, "mem_trend": "", "age_s": 12044, "ppid_cmd": "Slack"}
   ]
 }
 ```
 
-`sys` comes from [macmon](https://github.com/vladkens/macmon) (sudo-free Apple Silicon power/util/temps via private IOKit). `top_cpu` is a real-time delta read (uses `top -l 2 -s 1` because `top -l 1`'s per-process CPU% is invalid). `top_mem` is a snapshot. `cmd` comes from `top`, with a best-effort `ps` basename cleanup for macOS app helpers so names like `Slack Helper (Renderer)` do not get truncated; full command-line arguments are never stored. `mem_mb` is parsed numeric (MB), `mem_trend` is top's `+`/`-` growing/shrinking indicator.
+`sys` comes from [macmon](https://github.com/vladkens/macmon) (sudo-free Apple Silicon power/util/temps via private IOKit). `top_cpu` is a real-time delta read (uses `top -l 2 -s 1` because `top -l 1`'s per-process CPU% is invalid). `top_mem` is a snapshot. `cmd` comes from `top`, with a best-effort `ps` basename cleanup for macOS app helpers so names like `Slack Helper (Renderer)` do not get truncated; full command-line arguments are never stored. `mem_mb` is parsed numeric (MB), `mem_trend` is top's `+`/`-` growing/shrinking indicator. `age_s` is seconds since the process started (`null` means the process exited between `top` and the enrichment `ps` call — the short-lived signal), and `ppid_cmd` is the parent process command basename — together they distinguish a transient build script from a long-running dev server when the `cmd` itself is just `node`. See `doc/design.md` for the privacy boundary.
 
 ## Storage
 

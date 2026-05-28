@@ -103,9 +103,14 @@ for src in "${HERE}/bin/sample.sh" "${HERE}/bin/rotate.sh" \
            "${HERE}/bin/query.sh"  "${HERE}/bin/vitals"; do
   /bin/cp -p "$src" "${RUNTIME_BIN}/"
 done
-# bin/sample.sh resolves lib/extract-top.awk relative to itself (${0:A:h:h}/lib/),
-# so the awk file must travel with the runtime copy.
-/bin/cp -p "${HERE}/lib/extract-top.awk" "${RUNTIME_LIB}/"
+# bin/sample.sh resolves these awk libs relative to itself (${0:A:h:h}/lib/),
+# so every file it references via ${REPO_ROOT}/lib/* must travel with the
+# runtime copy. tests/test-runtime-layout.sh scrapes sample.sh for those
+# references and asserts install.sh mentions each one — adding a new lib
+# to sample.sh without updating this list fails that test loudly.
+/bin/cp -p "${HERE}/lib/extract-top.awk"         "${RUNTIME_LIB}/"
+/bin/cp -p "${HERE}/lib/etime-to-seconds.awk"    "${RUNTIME_LIB}/"
+/bin/cp -p "${HERE}/lib/enrich-process-info.awk" "${RUNTIME_LIB}/"
 /bin/cp -p "${HERE}/uninstall.sh" "${RUNTIME}/uninstall.sh"
 /bin/chmod 700 "${RUNTIME_BIN}"/* "${RUNTIME}/uninstall.sh"
 /bin/chmod 600 "${RUNTIME_LIB}"/*

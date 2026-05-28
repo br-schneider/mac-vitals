@@ -86,6 +86,28 @@ This makes numeric filtering and threshold comparisons trivial in jq, instead of
 
 macOS `top` can truncate the COMMAND column (`Slack Helper (Re`, `Google Chrome He`, etc.). For app-bundle helpers, `sample.sh` does a best-effort cleanup by asking `ps -p <pid> -o command=` for the executable path and storing only the executable basename, such as `Slack Helper (Renderer)`. It deliberately does **not** store the full argv string, because browser helpers and developer tools often include URLs, file paths, project names, or other sensitive context in command-line arguments. If `ps` fails or the process exits between `top` and `ps`, the original `top` command is kept.
 
+### Per-process observability (age + parent)
+
+Every `top_cpu[]` and `top_mem[]` row carries two additional identity fields, both populated from one batched `ps` lookup (`pid=,ppid=,etime=,command=`) per top sample:
+
+- `age_s` — integer seconds since the process started, parsed from `ps -o etime=`. `null` means top saw the process but it had exited by the time the enrichment ps call ran (a positive "short-lived" signal — distinct from `0`, which is the legitimate value for a process started this same second).
+- `ppid_cmd` — parent process command basename, with the same `.app/Contents/MacOS/` cleanup applied as for the process's own cmd. `""` when the parent's ps lookup failed (parent reaped between calls).
+
+These two fields exist to answer the question "what is this `node`?" without crossing the argv boundary. Together they distinguish:
+
+- a freshly-spawned transient (`node, age_s: 4, ppid_cmd: "npm"`) from a long-running dev server (`node, age_s: 64822, ppid_cmd: "Zed"`)
+- a TypeScript language server (`node ← Zed`) from a Next.js dev server (`node ← zsh` or `node ← npm`) from a worker (`node ← node`)
+- a Slack renderer (`Slack Helper ← Slack`) from a system helper (`Slack Helper ← launchd`)
+
+What we deliberately still do **not** capture:
+
+- `argv[1..n]` — full command-line tokens after the executable. This is where URLs, file paths, secrets-in-flags, and project names live.
+- `cwd` (process working directory basename) — would identify which project a `node` belongs to, but would also record a per-minute history of what the user is working on. Out of scope at this privacy tier.
+
+A single batched `ps -p PID1,…,PIDN -o pid=,ppid=,etime=,command=` covers all top PIDs at once, and a second batched call covers unique parent PIDs. Total ps invocations per sample: 2, independent of N. The previous per-PID lookup in `display_name_for_pid` is gone — `enrich_with_ps_data` replaces it.
+
+The two fields are strictly additive on the schema (no `_v` bump). Pre-existing records simply lack them; consumers that read these fields treat missing values the same as `null`/`""`.
+
 ## Self-observability
 
 `vitals doctor` checks: both LaunchAgents loaded, `sample.err` size and last-write age, schema version on the most recent record, `sys` block has at least 5 keys (catches macmon failures), `top_cpu` has at least 10 entries (catches `top` parse degradation), and gaps >90s in today's timeline (sleep periods are usually longer than this; a 91s gap is more interesting than a 6-hour one).

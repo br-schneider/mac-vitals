@@ -218,6 +218,30 @@ cmd_latest() {
     def lpad(s; w): (("                    " + (s|tostring))[-w:]);
     def rpad(s; w): ((s|tostring) + "                                                                ")[:w];
 
+    # Pretty-print process age in seconds:
+    #   null  → "<short-lived>"  (top saw it, ps did not — the process exited
+    #                             within ~1s of the top sample. This is the
+    #                             positive signal we want to surface explicitly,
+    #                             not hide as missing data.)
+    #   <60s  → "Ns"
+    #   <1h   → "Nm"
+    #   <1d   → "Nh"
+    #   else  → "Nd"
+    # Records written before age_s landed have no field at all → null → same
+    # rendering as short-lived. Acceptable for the brief migration window.
+    def pretty_age(s):
+      if s == null then "short-lived"
+      elif s < 60 then "\(s)s"
+      elif s < 3600 then "\(s/60|floor)m"
+      elif s < 86400 then "\(s/3600|floor)h"
+      else "\(s/86400|floor)d" end;
+
+    # Compose the "age + parent" suffix. Empty parent (ps lookup missed) is
+    # rendered without "via" so we never print a trailing "via ".
+    def suffix:
+      "  \(pretty_age(.age_s))" +
+      (if (.ppid_cmd // "") != "" then "  via \(.ppid_cmd)" else "" end);
+
     "sample \(.ts)  (\($age))",
     "",
     "system",
@@ -236,11 +260,11 @@ cmd_latest() {
     "",
     "top cpu",
     (.top_cpu[0:8][]? |
-      "  \(lpad(((.cpu * 10 | floor) / 10)|tostring; 5))%  \(rpad(.cmd; 38))  pid \(lpad(.pid|tostring; 6))  \(lpad((.mem_mb|floor)|tostring; 5)) MB"),
+      "  \(lpad(((.cpu * 10 | floor) / 10)|tostring; 5))%  \(rpad(.cmd; 28))  pid \(lpad(.pid|tostring; 6))  \(lpad((.mem_mb|floor)|tostring; 5)) MB\(suffix)"),
     "",
     "top mem",
     (.top_mem[0:8][]? |
-      "  \(lpad((.mem_mb|floor)|tostring; 6)) MB  \(rpad(.cmd; 38))  pid \(lpad(.pid|tostring; 6))\(if .mem_trend == "+" then "  (growing)" elif .mem_trend == "-" then "  (shrinking)" else "" end)")
+      "  \(lpad((.mem_mb|floor)|tostring; 6)) MB  \(rpad(.cmd; 28))  pid \(lpad(.pid|tostring; 6))\(if .mem_trend == "+" then "  (growing)" elif .mem_trend == "-" then "  (shrinking)" else "" end)\(suffix)")
   '
 }
 
